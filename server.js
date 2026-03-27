@@ -7,27 +7,9 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Get all md files in a directory (recursive)
-app.post('/api/list', (req, res) => {
-  const { dirPath } = req.body;
-  
-  if (!dirPath) {
-    return res.status(400).json({ error: 'dirPath is required' });
-  }
-
-  const resolvedPath = path.resolve(dirPath);
-  
-  if (!fs.existsSync(resolvedPath)) {
-    return res.status(404).json({ error: 'Directory not found' });
-  }
-
-  const stat = fs.statSync(resolvedPath);
-  if (!stat.isDirectory()) {
-    return res.status(400).json({ error: 'Path is not a directory' });
-  }
-
+function getMarkdownFiles(resolvedPath) {
   const mdFiles = [];
-  
+
   function scanDir(dir, relativePath = '') {
     const items = fs.readdirSync(dir);
     for (const item of items) {
@@ -48,29 +30,111 @@ app.post('/api/list', (req, res) => {
       }
     }
   }
-  
+
   scanDir(resolvedPath);
-  res.json({ files: mdFiles, basePath: resolvedPath });
+  return mdFiles;
+}
+
+function getResolvedPath(targetPath) {
+  if (!targetPath) {
+    throw new Error('Path is required');
+  }
+
+  const resolvedPath = path.resolve(targetPath);
+  if (!fs.existsSync(resolvedPath)) {
+    throw new Error('Path not found');
+  }
+
+  return resolvedPath;
+}
+
+function readMarkdownFile(filePath) {
+  if (!filePath.toLowerCase().endsWith('.md')) {
+    throw new Error('Only .md files are allowed');
+  }
+
+  return {
+    content: fs.readFileSync(filePath, 'utf-8'),
+    fileName: path.basename(filePath),
+    file: {
+      name: path.basename(filePath),
+      path: filePath,
+      relativePath: path.basename(filePath),
+      dir: path.dirname(filePath)
+    }
+  };
+}
+
+// Open a directory or a single md file
+app.post('/api/open', (req, res) => {
+  const { targetPath } = req.body;
+
+  try {
+    const resolvedPath = getResolvedPath(targetPath);
+    const stat = fs.statSync(resolvedPath);
+
+    if (stat.isDirectory()) {
+      return res.json({
+        type: 'directory',
+        files: getMarkdownFiles(resolvedPath),
+        basePath: resolvedPath
+      });
+    }
+
+    if (!stat.isFile()) {
+      return res.status(400).json({ error: 'Path must be a directory or .md file' });
+    }
+
+    return res.json({
+      type: 'file',
+      ...readMarkdownFile(resolvedPath)
+    });
+  } catch (error) {
+    const status = error.message === 'Path not found' ? 404 : 400;
+    return res.status(status).json({ error: error.message });
+  }
+});
+
+// Get all md files in a directory (recursive)
+app.post('/api/list', (req, res) => {
+  const { dirPath } = req.body;
+
+  try {
+    const resolvedPath = getResolvedPath(dirPath);
+    const stat = fs.statSync(resolvedPath);
+
+    if (!stat.isDirectory()) {
+      return res.status(400).json({ error: 'Path is not a directory' });
+    }
+
+    return res.json({ files: getMarkdownFiles(resolvedPath), basePath: resolvedPath });
+  } catch (error) {
+    const status = error.message === 'Path not found' ? 404 : 400;
+    return res.status(status).json({ error: error.message });
+  }
 });
 
 // Read a specific md file
 app.post('/api/read', (req, res) => {
   const { filePath } = req.body;
-  
+
   if (!filePath) {
     return res.status(400).json({ error: 'filePath is required' });
   }
 
-  if (!fs.existsSync(filePath)) {
-    return res.status(404).json({ error: 'File not found' });
-  }
+  try {
+    const resolvedPath = getResolvedPath(filePath);
+    const stat = fs.statSync(resolvedPath);
 
-  if (!filePath.endsWith('.md')) {
-    return res.status(400).json({ error: 'Only .md files are allowed' });
-  }
+    if (!stat.isFile()) {
+      return res.status(400).json({ error: 'Path is not a file' });
+    }
 
-  const content = fs.readFileSync(filePath, 'utf-8');
-  res.json({ content, fileName: path.basename(filePath) });
+    return res.json(readMarkdownFile(resolvedPath));
+  } catch (error) {
+    const status = error.message === 'Path not found' ? 404 : 400;
+    return res.status(status).json({ error: error.message });
+  }
 });
 
 const PORT = 3001;

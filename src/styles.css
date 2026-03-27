@@ -37,15 +37,24 @@ body {
 .path-input {
   display: flex;
   gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
 }
 
 .path-input input {
-  flex: 1;
+  flex: 1 1 320px;
+  min-width: 220px;
   padding: 10px 16px;
   border: none;
   border-radius: 6px;
   font-size: 14px;
   background: rgba(255,255,255,0.95);
+}
+
+.path-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .path-input input:focus {

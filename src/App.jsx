@@ -9,6 +9,42 @@ import 'vditor/dist/index.css';
 
 const API_BASE = 'http://localhost:3001/api';
 const HISTORY_KEY = 'md-viewer-history';
+const MARKDOWN_FILE_PATTERN = /\.md$/i;
+const LOCAL_FILE_PREFIX = 'local-file://';
+
+function createLocalFileRecords(fileList) {
+  return fileList
+    .filter((file) => MARKDOWN_FILE_PATTERN.test(file.name))
+    .map((file, index) => {
+      const relativePath = file.webkitRelativePath || file.name;
+      const segments = relativePath.split('/').filter(Boolean);
+      const name = segments[segments.length - 1] || file.name;
+
+      return {
+        name,
+        path: `${LOCAL_FILE_PREFIX}${relativePath}#${file.lastModified}#${index}`,
+        relativePath,
+        dir: segments.length > 1 ? segments.slice(0, -1).join('/') : '/',
+        source: 'local',
+        file
+      };
+    })
+    .sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+}
+
+function readLocalFileContent(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (event) => resolve(String(event.target?.result || ''));
+    reader.onerror = () => reject(new Error('读取本地文件失败'));
+    reader.readAsText(file);
+  });
+}
+
+function getPathLabel(targetPath) {
+  const segments = String(targetPath).split(/[/\\]/).filter(Boolean);
+  return segments.slice(-2).join('/') || targetPath;
+}
 
 function App() {
   const [dirPath, setDirPath] = useState('');
@@ -30,6 +66,8 @@ function App() {
   const vditorInstanceRef = useRef(null);
   const vditorReadyRef = useRef(false);
   const editorShadowValueRef = useRef('');
+  const localFileInputRef = useRef(null);
+  const localFolderInputRef = useRef(null);
 
   // Resizer drag handlers
   const handleResizeStart = useCallback((e) => {
@@ -176,22 +214,37 @@ function App() {
     setToc(headings);
   }, [content]);
 
-  const loadDirectory = async (targetPath = dirPath) => {
+  const openPath = async (targetPath = dirPath) => {
     const normalizedPath = targetPath.trim();
     if (!normalizedPath) return;
+
     setLoading(true);
     setError('');
     try {
-      const res = await fetch(`${API_BASE}/list`, {
+      const res = await fetch(`${API_BASE}/open`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dirPath: normalizedPath })
+        body: JSON.stringify({ targetPath: normalizedPath })
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
-      setFiles(data.files);
-      setSelectedFile(null);
-      setContent('');
+      if (!res.ok) throw new Error(data.error || '打开失败');
+
+      setDirPath(normalizedPath);
+
+      if (data.type === 'directory') {
+        setFiles(data.files);
+        setSelectedFile(null);
+        setContent('');
+        setFileName('');
+      } else if (data.type === 'file') {
+        setFiles(data.file ? [data.file] : []);
+        setContent(data.content);
+        setFileName(data.fileName);
+        setSelectedFile(data.file?.path || normalizedPath);
+      } else {
+        throw new Error('未知路径类型');
+      }
+
       saveToHistory(normalizedPath);
     } catch (err) {
       setError(err.message);
@@ -204,6 +257,14 @@ function App() {
     setLoading(true);
     setError('');
     try {
+      if (file.source === 'local') {
+        const nextContent = await readLocalFileContent(file.file);
+        setContent(nextContent);
+        setFileName(file.relativePath || file.name);
+        setSelectedFile(file.path);
+        return;
+      }
+
       const res = await fetch(`${API_BASE}/read`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -219,6 +280,53 @@ function App() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleChooseFolder = () => {
+    localFolderInputRef.current?.click();
+  };
+
+  const handleChooseFile = () => {
+    localFileInputRef.current?.click();
+  };
+
+  const handleFolderSelected = (e) => {
+    const selectedFiles = Array.from(e.target.files || []);
+    e.target.value = '';
+
+    const localFiles = createLocalFileRecords(selectedFiles);
+    if (localFiles.length === 0) {
+      setError('所选文件夹中没有 .md 文件');
+      setFiles([]);
+      setSelectedFile(null);
+      setContent('');
+      setFileName('');
+      return;
+    }
+
+    const rootName = localFiles[0]?.relativePath.split('/').filter(Boolean)[0] || '';
+    setError('');
+    setDirPath(rootName);
+    setFiles(localFiles);
+    setSelectedFile(null);
+    setContent('');
+    setFileName('');
+  };
+
+  const handleFileSelected = async (e) => {
+    const [selectedFile] = Array.from(e.target.files || []);
+    e.target.value = '';
+
+    if (!selectedFile) return;
+    if (!MARKDOWN_FILE_PATTERN.test(selectedFile.name)) {
+      setError('请选择 .md 文件');
+      return;
+    }
+
+    const [localFile] = createLocalFileRecords([selectedFile]);
+    setDirPath(localFile.relativePath);
+    setFiles([localFile]);
+    await loadFile(localFile);
   };
 
   const scrollToHeading = (id) => {
@@ -239,22 +347,20 @@ function App() {
     setIsDragging(false);
   };
 
-  const handleDrop = (e) => {
+  const handleDrop = async (e) => {
     e.preventDefault();
     setIsDragging(false);
-    const file = e.dataTransfer.files[0];
-    if (file && file.name.endsWith('.md')) {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        setContent(event.target.result);
-        setFileName(file.name);
-        setSelectedFile(null);
-        setFiles([]);
-      };
-      reader.readAsText(file);
-    } else {
+
+    const [droppedFile] = Array.from(e.dataTransfer.files || []);
+    if (!droppedFile || !MARKDOWN_FILE_PATTERN.test(droppedFile.name)) {
       setError('请拖入 .md 文件');
+      return;
     }
+
+    const [localFile] = createLocalFileRecords([droppedFile]);
+    setDirPath(localFile.relativePath);
+    setFiles([localFile]);
+    await loadFile(localFile);
   };
 
   // Custom heading renderer to add IDs
@@ -276,12 +382,36 @@ function App() {
             type="text"
             value={dirPath}
             onChange={(e) => setDirPath(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && loadDirectory()}
-            placeholder="输入文件夹路径，如: /Users/xxx/docs"
+            onKeyDown={(e) => e.key === 'Enter' && openPath()}
+            placeholder="输入本地文件夹路径或 .md 文件路径"
           />
-          <button onClick={loadDirectory} disabled={loading}>
-            {loading ? '加载中...' : '加载'}
-          </button>
+          <div className="path-actions">
+            <button onClick={openPath} disabled={loading}>
+              {loading ? '打开中...' : '打开路径'}
+            </button>
+            <button type="button" onClick={handleChooseFolder} disabled={loading}>
+              选择文件夹
+            </button>
+            <button type="button" onClick={handleChooseFile} disabled={loading}>
+              选择文件
+            </button>
+          </div>
+          <input
+            ref={localFolderInputRef}
+            type="file"
+            multiple
+            hidden
+            webkitdirectory=""
+            directory=""
+            onChange={handleFolderSelected}
+          />
+          <input
+            ref={localFileInputRef}
+            type="file"
+            accept=".md,text/markdown"
+            hidden
+            onChange={handleFileSelected}
+          />
         </div>
         {error && <div className="error">{error}</div>}
         {historyPaths.length > 0 && (
@@ -291,12 +421,9 @@ function App() {
               <span
                 key={path}
                 className="history-item"
-                onClick={() => {
-                  setDirPath(path);
-                  loadDirectory(path);
-                }}
+                onClick={() => openPath(path)}
               >
-                {path.split('/').slice(-2).join('/')}
+                {getPathLabel(path)}
                 <span className="history-remove" onClick={(e) => removeFromHistory(path, e)}>×</span>
               </span>
             ))}
@@ -311,7 +438,7 @@ function App() {
         <aside className="sidebar file-list">
           <h2>文件列表</h2>
           {Object.keys(groupedFiles).length === 0 ? (
-            <p className="hint">输入路径后加载文件</p>
+            <p className="hint">输入路径，或用上方按钮选择本地文件夹 / 文件</p>
           ) : (
             Object.entries(groupedFiles).map(([dir, dirFiles]) => (
               <div key={dir} className="file-group">
@@ -441,7 +568,7 @@ function App() {
             >
               <div className="drop-icon">📄</div>
               <div className="drop-text">拖拽 .md 文件到此处</div>
-              <div className="drop-hint">或从左侧文件列表选择</div>
+              <div className="drop-hint">或使用上方按钮选择本地文件 / 文件夹</div>
             </div>
           )}
         </main>
